@@ -29,7 +29,9 @@ class LaporanController extends Controller
         $labaBersih     = 0;
 
         if (auth()->user()->role == 'pemilik') {
-            $totalPembelian = LaporanPembelian::whereBetween('tanggal', [$dari, $sampai])->sum('total');
+            $totalPembelian = LaporanPembelian::whereBetween('tanggal', [$dari, $sampai])
+                ->whereHas('transaksi', fn ($query) => $query->where('jenis', 'pembelian'))
+                ->sum('total');
             $labaBersih     = $totalPenjualan - $totalPembelian;
         }
 
@@ -56,6 +58,7 @@ class LaporanController extends Controller
             ->join('transaksi', 'detail_transaksi.id_transaksi', '=', 'transaksi.id_transaksi')
             ->join('produk', 'detail_transaksi.id_produk', '=', 'produk.id_produk')
             ->where('transaksi.jenis', 'penjualan')
+            ->whereNull('transaksi.deleted_at')
             ->whereBetween('transaksi.tanggal', [$dari, $sampai])
             ->select('produk.nama_produk', DB::raw('SUM(detail_transaksi.jumlah) as total_terjual'), DB::raw('SUM(detail_transaksi.subtotal) as total_pendapatan'))
             ->groupBy('produk.id_produk', 'produk.nama_produk')

@@ -11,6 +11,7 @@ use App\Models\Transaksi;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
 use PHPUnit\Framework\Attributes\DataProvider;
+use Symfony\Component\HttpFoundation\Response;
 
 class TransaksiControllerTest extends BaseTugasTest
 {
@@ -110,6 +111,18 @@ class TransaksiControllerTest extends BaseTugasTest
         $this->assertSame(0, $produk->fresh()->stok_toko);
     }
 
+    public function test_store_penjualan_grosir_di_bawah_minimum(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update(['stok_gudang' => 10, 'harga_satuan' => 10000, 'harga_grosir' => 8000, 'minimal_grosir' => 5]);
+
+        $response = $this->controller->store($this->request($this->salePayload($produk, 1, 'grosir', 8000)));
+
+        $this->assertInstanceOf(\Illuminate\Http\RedirectResponse::class, $response);
+        $this->assertSame(10, $produk->fresh()->stok_gudang);
+        $this->assertSame(0, Transaksi::count());
+    }
+
     public function test_store_penjualan_produk_terhapus(): void
     {
         $produk = $this->createProduk();
@@ -118,12 +131,19 @@ class TransaksiControllerTest extends BaseTugasTest
         $this->assertInstanceOf(\Illuminate\Http\RedirectResponse::class, $response);
     }
 
+
     public function test_store_penjualan_bayar_kurang(): void
     {
         $produk = $this->createProduk();
         $produk->update(['harga_satuan' => 10000, 'stok_toko' => 10]);
-        $response = $this->controller->store($this->request($this->salePayload($produk, 2, 'eceran', 1)));
+
+        $payload = $this->salePayload($produk, 2, 'eceran', 1000);
+        $request = $this->request($payload);
+        $response = $this->controller->store($request);
+
         $this->assertInstanceOf(\Illuminate\Http\RedirectResponse::class, $response);
+        $this->assertSame(Response::HTTP_FOUND, $response->getStatusCode());
+        $this->assertSame('Uang bayar tidak cukup.', $response->getSession()->get('errors')->first('bayar'));
         $this->assertSame(0, Transaksi::count());
     }
 
@@ -132,11 +152,12 @@ class TransaksiControllerTest extends BaseTugasTest
         $produk = $this->createProduk();
         $produk->update(['harga_satuan' => 10000, 'stok_toko' => 10]);
         $diskon = Diskon::create(['kode_diskon' => 'D' . uniqid(), 'nama_diskon' => 'Diskon', 'besar_diskon' => 10, 'minimal_beli' => 1, 'is_aktif' => true, 'mulai_tgl' => now()->subDay(), 'selesai_tgl' => now()->addDay(), 'lokasi_berlaku' => 'semua']);
-        $produk->diskon()->attach($diskon->id_diskon);
+        $diskonLebihBesar = Diskon::create(['kode_diskon' => 'D' . uniqid(), 'nama_diskon' => 'Diskon besar', 'besar_diskon' => 20, 'minimal_beli' => 5, 'is_aktif' => true, 'mulai_tgl' => now()->subDay(), 'selesai_tgl' => now()->addDay(), 'lokasi_berlaku' => 'semua']);
+        $produk->diskon()->attach([$diskon->id_diskon, $diskonLebihBesar->id_diskon]);
 
-        $this->controller->store($this->request($this->salePayload($produk, 2, 'eceran', 18000)));
+        $this->controller->store($this->request($this->salePayload($produk, 1, 'eceran', 10000)));
 
-        $this->assertDatabaseHas('transaksi', ['total_diskon' => 2000, 'total' => 18000]);
+        $this->assertDatabaseHas('transaksi', ['total_diskon' => 1000, 'total' => 9000, 'kembalian' => 1000]);
     }
 
     public function test_store_penjualan_multi_items(): void
@@ -182,12 +203,18 @@ class TransaksiControllerTest extends BaseTugasTest
 
     public function test_sampah_pulihkan_hapus_permanen(): void
     {
+        $produk = $this->createProduk();
+        $produk->update(['stok_toko' => 48]);
         $sale = Transaksi::create(['jenis' => 'penjualan', 'tanggal' => now()->toDateString(), 'id_user' => $this->pemilik->id, 'total' => 100]);
+        DetailTransaksi::create(['id_transaksi' => $sale->id_transaksi, 'id_produk' => $produk->id_produk, 'jumlah' => 2, 'harga' => 20, 'subtotal' => 40, 'tipe_stok' => 'toko']);
         $sale->delete();
+        $produk->update(['stok_toko' => 50]);
         $view = $this->controller->sampah();
         $this->assertSame('transaksi.sampah', $view->name());
         $this->controller->pulihkan($sale->id_transaksi);
         $this->assertDatabaseHas('transaksi', ['id_transaksi' => $sale->id_transaksi, 'deleted_at' => null]);
+        $this->assertSame(48, $produk->fresh()->stok_toko);
+        $sale->detail()->delete();
         $sale->delete();
         $this->controller->hapusPermanen($sale->id_transaksi);
         $this->assertDatabaseMissing('transaksi', ['id_transaksi' => $sale->id_transaksi]);
@@ -224,6 +251,27 @@ class TransaksiControllerTest extends BaseTugasTest
         $this->assertInstanceOf(\Illuminate\Http\RedirectResponse::class, $invalid);
     }
 
+    public function test_store_pembelian_array_kosong_mengembalikan_422(): void
+    {
+        $produk = $this->createProduk();
+        $base = [
+            'tanggal' => now()->toDateString(),
+            'id_produk' => [$produk->id_produk],
+            'metode_pembayaran' => 'tunai',
+        ];
+
+        $jumlahKosong = $this->request($base + ['jumlah' => [], 'harga_beli' => [7000]]);
+        $jumlahKosong->headers->set('Accept', 'application/json');
+        $response = $this->controller->storePembelian($jumlahKosong);
+        $this->assertSame(422, $response->getStatusCode());
+
+        $hargaKosong = $this->request($base + ['jumlah' => [3], 'harga_beli' => []]);
+        $hargaKosong->headers->set('Accept', 'application/json');
+        $response = $this->controller->storePembelian($hargaKosong);
+        $this->assertSame(422, $response->getStatusCode());
+        $this->assertSame(0, Transaksi::count());
+    }
+
     public function test_show_pembelian_dan_print_struk(): void
     {
         $purchase = Transaksi::create(['jenis' => 'pembelian', 'tanggal' => now()->toDateString(), 'id_user' => $this->pemilik->id, 'total' => 100]);
@@ -238,8 +286,11 @@ class TransaksiControllerTest extends BaseTugasTest
         $purchase = Transaksi::create(['jenis' => 'pembelian', 'tanggal' => now()->toDateString(), 'id_user' => $this->pemilik->id, 'total' => 100]);
         DetailTransaksi::create(['id_transaksi' => $purchase->id_transaksi, 'id_produk' => $produk->id_produk, 'jumlah' => 5, 'harga_beli' => 20, 'subtotal' => 100, 'tipe_stok' => 'gudang']);
         $before = $produk->fresh()->stok_gudang;
-        $this->controller->destroyPembelian($purchase->id_transaksi);
+        $produk->update(['stok_gudang' => $before + 5]);
         $this->assertSame($before + 5, $produk->fresh()->stok_gudang);
+
+        $this->controller->destroyPembelian($purchase->id_transaksi);
+        $this->assertSame($before, $produk->fresh()->stok_gudang);
         $this->assertSoftDeleted('transaksi', ['id_transaksi' => $purchase->id_transaksi]);
     }
 }

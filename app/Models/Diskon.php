@@ -41,8 +41,8 @@ class Diskon extends Model
     {
         $today = now()->toDateString();
         return $this->is_aktif
-            && $this->mulai_tgl <= $today
-            && $this->selesai_tgl >= $today;
+            && $this->mulai_tgl->toDateString() <= $today
+            && $this->selesai_tgl->toDateString() >= $today;
     }
 
     // app/Models/Diskon.php

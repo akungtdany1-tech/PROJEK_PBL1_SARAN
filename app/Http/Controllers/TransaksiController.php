@@ -36,8 +36,8 @@ class TransaksiController extends Controller
         $today = now()->toDateString();
         $produk = Produk::with(['kategori', 'diskon' => function($query) use ($today) {
             $query->where('is_aktif', true)
-                ->where('mulai_tgl', '<=', $today)
-                ->where('selesai_tgl', '>=', $today);
+                ->whereDate('mulai_tgl', '<=', $today)
+                ->whereDate('selesai_tgl', '>=', $today);
         }])->get();
         $kategori = Kategori::all();
         $pelanggan = Pelanggan::all();
@@ -95,6 +95,11 @@ class TransaksiController extends Controller
             $jumlah = (int) $item['jumlah'];
             $tipe   = $item['tipe'];
 
+            if ($tipe === 'grosir' && $produk->minimal_grosir > 0 && $jumlah < $produk->minimal_grosir) {
+                $errorsStok[] = "Minimal pembelian grosir {$produk->nama_produk} adalah {$produk->minimal_grosir} pcs.";
+                continue;
+            }
+
             $harga = ($tipe === 'grosir')
                 ? ($produk->harga_grosir ?? $produk->harga_satuan)
                 : $produk->harga_satuan;
@@ -119,6 +124,7 @@ class TransaksiController extends Controller
                     $q->whereNull('id_pelanggan')
                       ->orWhere('id_pelanggan', $request->id_pelanggan ?: null);
                 })
+                ->where($tipe === 'grosir' ? 'minimal_beli_grosir' : 'minimal_beli', '<=', $jumlah)
                 ->orderByDesc('besar_diskon')
                 ->orderBy('id_diskon')
                 ->first();
@@ -265,10 +271,38 @@ class TransaksiController extends Controller
     // 🔹 PULIHKAN (restore)
     public function pulihkan($id)
     {
-        $t = Transaksi::withTrashed()->findOrFail($id);
-        $t->restore();
+        DB::beginTransaction();
+        try {
+            $t = Transaksi::withTrashed()
+                ->with('detail')
+                ->penjualan()
+                ->where('id_user', Auth::id())
+                ->whereNotNull('deleted_at')
+                ->findOrFail($id);
 
-        return redirect()->route('transaksi.sampah')->with('success', 'Transaksi berhasil dipulihkan');
+            foreach ($t->detail as $detail) {
+                $produk = Produk::lockForUpdate()->find($detail->id_produk);
+                if (!$produk) {
+                    throw new \Exception("Produk ID {$detail->id_produk} tidak ditemukan.");
+                }
+
+                $kolomStok = $detail->tipe === 'grosir' ? 'stok_gudang' : 'stok_toko';
+                if ($produk->{$kolomStok} < $detail->jumlah) {
+                    throw new \Exception("Stok {$produk->nama_produk} tidak cukup untuk memulihkan transaksi.");
+                }
+
+                $produk->{$kolomStok} -= $detail->jumlah;
+                $produk->save();
+            }
+
+            $t->restore();
+            DB::commit();
+
+            return redirect()->route('transaksi.sampah')->with('success', 'Transaksi berhasil dipulihkan');
+        } catch (\Exception $e) {
+            DB::rollback();
+            return back()->with('error', 'Gagal memulihkan transaksi.');
+        }
     }
 
     // 🔹 HAPUS PERMANEN
@@ -313,7 +347,9 @@ class TransaksiController extends Controller
         'keterangan'   => 'nullable|string|max:500',
         'id_produk'    => 'required|array|min:1',
         'id_produk.*'  => 'required|exists:produk,id_produk',
+        'jumlah'       => 'required|array|min:1',
         'jumlah.*'     => 'required|integer|min:1',
+        'harga_beli'   => 'required|array|min:1',
         'harga_beli.*' => 'required|integer|min:0',
     ]);
 
@@ -423,11 +459,14 @@ class TransaksiController extends Controller
     {
         DB::beginTransaction();
         try {
-            $pembelian = Transaksi::with('detail')->where('id_user', Auth::id())->findOrFail($id);
+            $pembelian = Transaksi::with('detail')
+                ->where('id_user', Auth::id())
+                ->where('jenis', 'pembelian')
+                ->findOrFail($id);
             foreach ($pembelian->detail as $detail) {
                 $produk = Produk::find($detail->id_produk);
                 if ($produk) {
-                    $produk->stok_gudang += $detail->jumlah;
+                    $produk->stok_gudang -= $detail->jumlah;
                     $produk->save();
                 }
             }

@@ -61,11 +61,43 @@ class LaporanControllerTest extends BaseTugasTest
     public function test_index_pembelian_pemilik_menghitung_total(): void
     {
         $hari = now()->toDateString();
-        LaporanPembelian::create(['id_pembelian' => 0, 'tanggal' => $hari, 'total' => 100, 'id_user' => $this->pemilik->id]);
+        $pembelian = Transaksi::create([
+            'jenis' => 'pembelian',
+            'tanggal' => $hari,
+            'id_user' => $this->pemilik->id,
+            'total' => 100,
+        ]);
+        LaporanPembelian::create([
+            'id_pembelian' => $pembelian->id_transaksi,
+            'tanggal' => $hari,
+            'total' => 100,
+            'id_user' => $this->pemilik->id,
+        ]);
 
         $view = $this->controller->index($this->request(['tab' => 'pembelian', 'dari' => $hari, 'sampai' => $hari]));
-
         $this->assertSame(100, $view->getData()['totalPembelian']);
+
+        $pembelian->delete();
+        $view = $this->controller->index($this->request(['tab' => 'pembelian', 'dari' => $hari, 'sampai' => $hari]));
+        $this->assertSame(0, $view->getData()['totalPembelian']);
+        $this->assertSame(0, $view->getData()['labaBersih']);
+    }
+
+    public function test_produk_terlaris_mengabaikan_penjualan_terhapus(): void
+    {
+        $hari = now()->toDateString();
+        $produk = $this->createProduk();
+        $aktif = Transaksi::create(['jenis' => 'penjualan', 'tanggal' => $hari, 'id_user' => $this->pemilik->id, 'total' => 100]);
+        \App\Models\DetailTransaksi::create(['id_transaksi' => $aktif->id_transaksi, 'id_produk' => $produk->id_produk, 'jumlah' => 1, 'harga' => 100, 'subtotal' => 100, 'tipe_stok' => 'toko']);
+        $terhapus = Transaksi::create(['jenis' => 'penjualan', 'tanggal' => $hari, 'id_user' => $this->pemilik->id, 'total' => 200]);
+        \App\Models\DetailTransaksi::create(['id_transaksi' => $terhapus->id_transaksi, 'id_produk' => $produk->id_produk, 'jumlah' => 2, 'harga' => 100, 'subtotal' => 200, 'tipe_stok' => 'toko']);
+        $terhapus->delete();
+
+        $view = $this->controller->index($this->request(['dari' => $hari, 'sampai' => $hari]));
+        $terlaris = $view->getData()['produkTerlaris']->first();
+
+        $this->assertSame(1, (int) $terlaris->total_terjual);
+        $this->assertSame(100, (int) $terlaris->total_pendapatan);
     }
 
     public function test_index_kasir_tidak_menghitung_total_pembelian(): void

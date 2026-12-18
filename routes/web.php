@@ -33,7 +33,9 @@ Route::middleware(['auth', 'role:pemilik,kasir,pemilik2'])->group(function () {
 // --- 3. ROUTE PENJUALAN (Kasir + Pemilik) ---
 Route::middleware(['auth', 'role:kasir,pemilik,pemilik2'])->group(function () {
     Route::get('/transaksi/stok-terkini', [TransaksiController::class, 'stokTerkini'])->name('transaksi.stokTerkini');
-    Route::resource('transaksi', TransaksiController::class)->only(['index', 'create', 'store', 'show', 'destroy']);
+    Route::resource('transaksi', TransaksiController::class)
+        ->only(['index', 'create', 'store', 'show', 'destroy'])
+        ->whereNumber('transaksi');
     Route::get('/transaksi/{id}/print', [TransaksiController::class, 'printStruk'])->name('transaksi.print');
 });
 
