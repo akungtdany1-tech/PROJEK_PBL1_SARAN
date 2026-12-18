@@ -123,6 +123,50 @@ class TransaksiControllerTest extends BaseTugasTest
         $this->assertSame(0, Transaksi::count());
     }
 
+    public function test_store_penjualan_grosir_di_bawah_minimum_menolak_satu_dan_empat_dus(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update(['stok_gudang' => 10, 'harga_satuan' => 10000, 'harga_grosir' => 8000, 'minimal_grosir' => 5]);
+
+        foreach ([1, 4] as $jumlah) {
+            $response = $this->controller->store($this->request($this->salePayload($produk, $jumlah, 'grosir', $jumlah * 8000)));
+
+            $this->assertInstanceOf(\Illuminate\Http\RedirectResponse::class, $response);
+            $this->assertSame(10, $produk->fresh()->stok_gudang);
+            $this->assertSame(0, Transaksi::count());
+            $this->assertStringContainsString('Minimal pembelian grosir', (string) $response->getSession()->get('errors')->first('stok'));
+            $this->assertStringContainsString('5 pcs', (string) $response->getSession()->get('errors')->first('stok'));
+        }
+    }
+
+    public function test_store_penjualan_grosir_valid_dan_eceran_memakai_stok_berbeda(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update([
+            'stok_gudang' => 100,
+            'stok_toko' => 50,
+            'harga_satuan' => 10000,
+            'harga_grosir' => 8000,
+            'minimal_grosir' => 5,
+        ]);
+
+        foreach ([[5, 40000], [6, 48000]] as [$jumlah, $total]) {
+            $this->controller->store($this->request($this->salePayload($produk, $jumlah, 'grosir', $total)));
+            $transaksi = Transaksi::where('jenis', 'penjualan')->latest('id_transaksi')->first();
+            $this->assertSame($total, (int) $transaksi->total);
+        }
+
+        $this->assertSame(89, (int) $produk->fresh()->stok_gudang);
+        $this->assertSame(50, (int) $produk->fresh()->stok_toko);
+
+        $this->controller->store($this->request($this->salePayload($produk, 1, 'eceran', 10000)));
+        $transaksi = Transaksi::where('jenis', 'penjualan')->latest('id_transaksi')->first();
+
+        $this->assertSame(10000, (int) $transaksi->total);
+        $this->assertSame(89, (int) $produk->fresh()->stok_gudang);
+        $this->assertSame(49, (int) $produk->fresh()->stok_toko);
+    }
+
     public function test_store_penjualan_produk_terhapus(): void
     {
         $produk = $this->createProduk();
@@ -151,13 +195,94 @@ class TransaksiControllerTest extends BaseTugasTest
     {
         $produk = $this->createProduk();
         $produk->update(['harga_satuan' => 10000, 'stok_toko' => 10]);
-        $diskon = Diskon::create(['kode_diskon' => 'D' . uniqid(), 'nama_diskon' => 'Diskon', 'besar_diskon' => 10, 'minimal_beli' => 1, 'is_aktif' => true, 'mulai_tgl' => now()->subDay(), 'selesai_tgl' => now()->addDay(), 'lokasi_berlaku' => 'semua']);
-        $diskonLebihBesar = Diskon::create(['kode_diskon' => 'D' . uniqid(), 'nama_diskon' => 'Diskon besar', 'besar_diskon' => 20, 'minimal_beli' => 5, 'is_aktif' => true, 'mulai_tgl' => now()->subDay(), 'selesai_tgl' => now()->addDay(), 'lokasi_berlaku' => 'semua']);
+        $diskon = Diskon::create(['kode_diskon' => 'D' . uniqid(), 'nama_diskon' => 'Diskon 10 persen', 'besar_diskon' => 10, 'minimal_beli' => 1, 'is_aktif' => true, 'mulai_tgl' => now()->subDay()->toDateString(), 'selesai_tgl' => now()->addDay()->toDateString(), 'lokasi_berlaku' => 'semua']);
+        $diskonLebihBesar = Diskon::create(['kode_diskon' => 'D' . uniqid(), 'nama_diskon' => 'Diskon 20 persen', 'besar_diskon' => 20, 'minimal_beli' => 5, 'is_aktif' => true, 'mulai_tgl' => now()->subDay()->toDateString(), 'selesai_tgl' => now()->addDay()->toDateString(), 'lokasi_berlaku' => 'semua']);
         $produk->diskon()->attach([$diskon->id_diskon, $diskonLebihBesar->id_diskon]);
 
         $this->controller->store($this->request($this->salePayload($produk, 1, 'eceran', 10000)));
 
         $this->assertDatabaseHas('transaksi', ['total_diskon' => 1000, 'total' => 9000, 'kembalian' => 1000]);
+        $transaksi = Transaksi::where('jenis', 'penjualan')->latest('id_transaksi')->first();
+        $this->assertSame(9000, (int) $transaksi->total);
+        $this->assertSame(1000, (int) $transaksi->kembalian);
+        $this->assertSame(9000, (int) $transaksi->detail->first()->subtotal);
+    }
+
+    public function test_store_penjualan_promo_aktif_hari_ini(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update(['harga_satuan' => 10000, 'stok_toko' => 10]);
+        $hariIni = now()->toDateString();
+        $diskon = Diskon::create([
+            'kode_diskon' => 'D' . uniqid(),
+            'nama_diskon' => 'Diskon hari ini',
+            'besar_diskon' => 10,
+            'minimal_beli' => 1,
+            'is_aktif' => true,
+            'mulai_tgl' => $hariIni,
+            'selesai_tgl' => $hariIni,
+            'lokasi_berlaku' => 'semua',
+        ]);
+        $produk->diskon()->attach($diskon->id_diskon);
+
+        $response = $this->controller->store($this->request($this->salePayload($produk, 1, 'eceran', 10000)));
+        $transaksi = Transaksi::where('jenis', 'penjualan')->latest('id_transaksi')->first();
+
+        $this->assertInstanceOf(\Illuminate\Http\RedirectResponse::class, $response);
+        $this->assertTrue($diskon->fresh()->is_aktif);
+        $this->assertSame(9000, (int) $transaksi->total);
+        $this->assertSame(9000, (int) $transaksi->detail->first()->subtotal);
+    }
+
+    public function test_store_penjualan_hanya_menerapkan_promo_yang_berlaku_hari_ini(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update(['harga_satuan' => 10000, 'stok_toko' => 10]);
+        $hariIni = now()->toDateString();
+        $kasus = [
+            ['selesai_tgl' => $hariIni, 'mulai_tgl' => $hariIni, 'is_aktif' => true, 'total' => 9000],
+            ['selesai_tgl' => now()->addDay()->toDateString(), 'mulai_tgl' => now()->addDay()->toDateString(), 'is_aktif' => true, 'total' => 10000],
+            ['selesai_tgl' => now()->subDay()->toDateString(), 'mulai_tgl' => now()->subDays(2)->toDateString(), 'is_aktif' => true, 'total' => 10000],
+            ['selesai_tgl' => $hariIni, 'mulai_tgl' => $hariIni, 'is_aktif' => false, 'total' => 10000],
+        ];
+
+        foreach ($kasus as $index => $data) {
+            $diskon = Diskon::create([
+                'kode_diskon' => 'D' . uniqid(),
+                'nama_diskon' => 'Kasus ' . ($index + 1),
+                'besar_diskon' => 10,
+                'minimal_beli' => 1,
+                'is_aktif' => $data['is_aktif'],
+                'mulai_tgl' => $data['mulai_tgl'],
+                'selesai_tgl' => $data['selesai_tgl'],
+                'lokasi_berlaku' => 'semua',
+            ]);
+            $produk->diskon()->attach($diskon->id_diskon);
+
+            $this->controller->store($this->request($this->salePayload($produk, 1, 'eceran', 10000)));
+            $transaksi = Transaksi::where('jenis', 'penjualan')->latest('id_transaksi')->first();
+            $this->assertSame($data['total'], (int) $transaksi->total, 'Kasus promo ' . ($index + 1));
+            $produk->diskon()->detach($diskon->id_diskon);
+        }
+    }
+
+    public function test_store_penjualan_memilih_promo_20_persen_untuk_lima_pcs(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update(['harga_satuan' => 10000, 'stok_toko' => 10]);
+        $promoSepuluh = Diskon::create(['kode_diskon' => 'D' . uniqid(), 'nama_diskon' => 'Diskon 10 persen', 'besar_diskon' => 10, 'minimal_beli' => 1, 'is_aktif' => true, 'mulai_tgl' => now()->subDay()->toDateString(), 'selesai_tgl' => now()->addDay()->toDateString(), 'lokasi_berlaku' => 'semua']);
+        $promoDuaPuluh = Diskon::create(['kode_diskon' => 'D' . uniqid(), 'nama_diskon' => 'Diskon 20 persen', 'besar_diskon' => 20, 'minimal_beli' => 5, 'is_aktif' => true, 'mulai_tgl' => now()->subDay()->toDateString(), 'selesai_tgl' => now()->addDay()->toDateString(), 'lokasi_berlaku' => 'semua']);
+        $produk->diskon()->attach([$promoSepuluh->id_diskon, $promoDuaPuluh->id_diskon]);
+
+        $response = $this->controller->store($this->request($this->salePayload($produk, 5, 'eceran', 50000)));
+        $transaksi = Transaksi::where('jenis', 'penjualan')->latest('id_transaksi')->first();
+
+        $this->assertInstanceOf(\Illuminate\Http\RedirectResponse::class, $response);
+        $this->assertSame(40000, (int) $transaksi->total);
+        $this->assertSame(10000, (int) $transaksi->kembalian);
+        $this->assertSame(10000, (int) $transaksi->total_diskon);
+        $this->assertSame(40000, (int) $transaksi->detail->first()->subtotal);
+        $this->assertSame(5, (int) $produk->fresh()->stok_toko);
     }
 
     public function test_store_penjualan_multi_items(): void
@@ -201,6 +326,83 @@ class TransaksiControllerTest extends BaseTugasTest
         $this->assertSame(15, $produk->fresh()->stok_toko);
     }
 
+    public function test_pemilik_melihat_sampah_penjualan_yang_dihapus(): void
+    {
+        $sale = Transaksi::create([
+            'jenis' => 'penjualan',
+            'tanggal' => now()->toDateString(),
+            'id_user' => $this->pemilik->id,
+            'total' => 10000,
+        ]);
+        $sale->delete();
+
+        $response = $this->get('/transaksi/sampah');
+
+        $response->assertOk();
+        $response->assertViewIs('transaksi.sampah');
+        $response->assertViewHas('transaksi', fn ($transaksi) => $transaksi->contains('id_transaksi', $sale->id_transaksi));
+    }
+
+    public function test_sampah_kosong_detail_aktif_dan_kasir_ditolak(): void
+    {
+        $response = $this->get('/transaksi/sampah');
+        $response->assertOk();
+        $response->assertViewIs('transaksi.sampah');
+        $response->assertViewHas('transaksi', fn ($transaksi) => $transaksi->isEmpty());
+
+        $sale = Transaksi::create([
+            'jenis' => 'penjualan',
+            'tanggal' => now()->toDateString(),
+            'id_user' => $this->pemilik->id,
+            'total' => 25000,
+        ]);
+        $detail = $this->get('/transaksi/' . $sale->id_transaksi);
+        $detail->assertOk();
+        $detail->assertViewIs('transaksi.show');
+        $detail->assertViewHas('transaksi', fn ($transaksi) => (int) $transaksi->total === 25000);
+
+        $this->actingAs($this->kasir);
+        $this->get('/transaksi/sampah')->assertStatus(302);
+    }
+
+    public function test_restore_penjualan_mengurangi_stok_satu_kali(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update(['harga_satuan' => 10000, 'stok_toko' => 50]);
+        $this->controller->store($this->request($this->salePayload($produk, 2, 'eceran', 20000)));
+        $sale = Transaksi::where('jenis', 'penjualan')->latest('id_transaksi')->first();
+        $this->assertSame(48, (int) $produk->fresh()->stok_toko);
+
+        $this->controller->destroy($sale->id_transaksi);
+        $this->assertSame(50, (int) $produk->fresh()->stok_toko);
+
+        $this->controller->pulihkan($sale->id_transaksi);
+        $this->assertSame(48, (int) $produk->fresh()->stok_toko);
+        $this->assertSame(1, Transaksi::penjualan()->count());
+        $this->assertSame(1, Transaksi::whereNull('deleted_at')->where('jenis', 'penjualan')->count());
+    }
+
+    public function test_restore_grosir_idempotent_dan_stok_toko_tetap(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update(['harga_grosir' => 8000, 'minimal_grosir' => 5, 'stok_gudang' => 100, 'stok_toko' => 50]);
+        $this->controller->store($this->request($this->salePayload($produk, 5, 'grosir', 40000)));
+        $sale = Transaksi::where('jenis', 'penjualan')->latest('id_transaksi')->first();
+
+        $this->assertSame(95, (int) $produk->fresh()->stok_gudang);
+        $this->assertSame(50, (int) $produk->fresh()->stok_toko);
+        $this->controller->destroy($sale->id_transaksi);
+        $this->assertSame(100, (int) $produk->fresh()->stok_gudang);
+
+        $this->controller->pulihkan($sale->id_transaksi);
+        $this->assertSame(95, (int) $produk->fresh()->stok_gudang);
+        $this->assertSame(50, (int) $produk->fresh()->stok_toko);
+
+        $this->controller->pulihkan($sale->id_transaksi);
+        $this->assertSame(95, (int) $produk->fresh()->stok_gudang);
+        $this->assertSame(50, (int) $produk->fresh()->stok_toko);
+    }
+
     public function test_sampah_pulihkan_hapus_permanen(): void
     {
         $produk = $this->createProduk();
@@ -238,6 +440,27 @@ class TransaksiControllerTest extends BaseTugasTest
         $this->assertSame('pembelian.create', $create->name());
     }
 
+    public function test_post_pembelian_valid_lalu_jumlah_nol_ditolak(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update(['stok_gudang' => 100]);
+        $base = [
+            'tanggal' => now()->toDateString(),
+            'id_produk' => [$produk->id_produk],
+            'metode_pembayaran' => 'tunai',
+        ];
+
+        $valid = $this->postJson('/pembelian', $base + ['jumlah' => [3], 'harga_beli' => [7000]]);
+        $valid->assertOk();
+        $this->assertSame(21000, (int) Transaksi::where('jenis', 'pembelian')->first()->total);
+        $this->assertSame(103, (int) $produk->fresh()->stok_gudang);
+
+        $invalid = $this->postJson('/pembelian', $base + ['jumlah' => [0], 'harga_beli' => [7000]]);
+        $invalid->assertStatus(422);
+        $this->assertSame(103, (int) $produk->fresh()->stok_gudang);
+        $this->assertSame(1, Transaksi::where('jenis', 'pembelian')->count());
+    }
+
     public function test_store_pembelian_valid_dan_invalid(): void
     {
         $produk = $this->createProduk();
@@ -249,6 +472,24 @@ class TransaksiControllerTest extends BaseTugasTest
 
         $invalid = $this->controller->storePembelian($this->request(['tanggal' => 'invalid', 'id_produk' => [], 'jumlah' => [0], 'harga_beli' => [-1]]));
         $this->assertInstanceOf(\Illuminate\Http\RedirectResponse::class, $invalid);
+    }
+
+    public function test_post_pembelian_json_array_kosong_mengembalikan_422_tanpa_perubahan(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update(['stok_gudang' => 100]);
+        $base = [
+            'tanggal' => now()->toDateString(),
+            'id_produk' => [$produk->id_produk],
+            'metode_pembayaran' => 'tunai',
+        ];
+
+        foreach ([['jumlah' => [], 'harga_beli' => [7000]], ['jumlah' => [3], 'harga_beli' => []]] as $payload) {
+            $response = $this->postJson('/pembelian', $base + $payload);
+            $response->assertStatus(422);
+            $this->assertSame(100, (int) $produk->fresh()->stok_gudang);
+            $this->assertSame(0, Transaksi::count());
+        }
     }
 
     public function test_store_pembelian_array_kosong_mengembalikan_422(): void
@@ -283,14 +524,41 @@ class TransaksiControllerTest extends BaseTugasTest
     public function test_destroy_pembelian_mengembalikan_stok(): void
     {
         $produk = $this->createProduk();
-        $purchase = Transaksi::create(['jenis' => 'pembelian', 'tanggal' => now()->toDateString(), 'id_user' => $this->pemilik->id, 'total' => 100]);
-        DetailTransaksi::create(['id_transaksi' => $purchase->id_transaksi, 'id_produk' => $produk->id_produk, 'jumlah' => 5, 'harga_beli' => 20, 'subtotal' => 100, 'tipe_stok' => 'gudang']);
-        $before = $produk->fresh()->stok_gudang;
-        $produk->update(['stok_gudang' => $before + 5]);
-        $this->assertSame($before + 5, $produk->fresh()->stok_gudang);
+        $produk->update(['stok_gudang' => 100, 'stok_toko' => 50]);
+        $purchase = Transaksi::create(['jenis' => 'pembelian', 'tanggal' => now()->toDateString(), 'id_user' => $this->pemilik->id, 'total' => 21000]);
+        DetailTransaksi::create(['id_transaksi' => $purchase->id_transaksi, 'id_produk' => $produk->id_produk, 'jumlah' => 3, 'harga_beli' => 7000, 'subtotal' => 21000, 'tipe_stok' => 'gudang']);
+
+        $produk->increment('stok_gudang', 3);
+        $this->assertSame(103, $produk->fresh()->stok_gudang);
+        $this->assertSame(50, $produk->fresh()->stok_toko);
 
         $this->controller->destroyPembelian($purchase->id_transaksi);
-        $this->assertSame($before, $produk->fresh()->stok_gudang);
+
+        $produk = $produk->fresh();
+        $this->assertSame(100, $produk->stok_gudang);
+        $this->assertSame(50, $produk->stok_toko);
         $this->assertSoftDeleted('transaksi', ['id_transaksi' => $purchase->id_transaksi]);
+    }
+
+    public function test_destroy_satu_pembelian_tidak_menghapus_pembelian_lain(): void
+    {
+        $produk = $this->createProduk();
+        $produk->update(['stok_gudang' => 100]);
+        $tanggal = now()->toDateString();
+
+        $tiga = Transaksi::create(['jenis' => 'pembelian', 'tanggal' => $tanggal, 'id_user' => $this->pemilik->id, 'total' => 21000]);
+        DetailTransaksi::create(['id_transaksi' => $tiga->id_transaksi, 'id_produk' => $produk->id_produk, 'jumlah' => 3, 'harga_beli' => 7000, 'subtotal' => 21000, 'tipe_stok' => 'gudang']);
+        $produk->increment('stok_gudang', 3);
+
+        $lima = Transaksi::create(['jenis' => 'pembelian', 'tanggal' => $tanggal, 'id_user' => $this->pemilik->id, 'total' => 35000]);
+        DetailTransaksi::create(['id_transaksi' => $lima->id_transaksi, 'id_produk' => $produk->id_produk, 'jumlah' => 5, 'harga_beli' => 7000, 'subtotal' => 35000, 'tipe_stok' => 'gudang']);
+        $produk->increment('stok_gudang', 5);
+
+        $this->assertSame(108, $produk->fresh()->stok_gudang);
+        $this->controller->destroyPembelian($tiga->id_transaksi);
+
+        $this->assertSame(105, $produk->fresh()->stok_gudang);
+        $this->assertSoftDeleted('transaksi', ['id_transaksi' => $tiga->id_transaksi]);
+        $this->assertDatabaseHas('transaksi', ['id_transaksi' => $lima->id_transaksi, 'deleted_at' => null]);
     }
 }

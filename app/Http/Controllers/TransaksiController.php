@@ -114,8 +114,8 @@ class TransaksiController extends Controller
             $today = now()->toDateString();
             $diskonAktif = $produk->diskon()
                 ->where('is_aktif', true)
-                ->where('mulai_tgl', '<=', $today)
-                ->where('selesai_tgl', '>=', $today)
+                ->whereDate('mulai_tgl', '<=', $today)
+                ->whereDate('selesai_tgl', '>=', $today)
                 ->where(function($q) use ($tipe) {
                     $q->where('lokasi_berlaku', 'semua')
                       ->orWhere('lokasi_berlaku', $tipe === 'grosir' ? 'gudang' : 'toko');

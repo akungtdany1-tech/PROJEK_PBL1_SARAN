@@ -83,6 +83,132 @@ class LaporanControllerTest extends BaseTugasTest
         $this->assertSame(0, $view->getData()['labaBersih']);
     }
 
+    public function test_laporan_pembelian_kosong_setelah_pembelian_dihapus(): void
+    {
+        $hari = now()->toDateString();
+        $produk = $this->createProduk();
+        $produk->update(['stok_gudang' => 100]);
+        $pembelian = Transaksi::create([
+            'jenis' => 'pembelian',
+            'tanggal' => $hari,
+            'id_user' => $this->pemilik->id,
+            'total' => 21000,
+        ]);
+        \App\Models\DetailTransaksi::create([
+            'id_transaksi' => $pembelian->id_transaksi,
+            'id_produk' => $produk->id_produk,
+            'jumlah' => 3,
+            'harga_beli' => 7000,
+            'subtotal' => 21000,
+            'tipe_stok' => 'gudang',
+        ]);
+        $produk->increment('stok_gudang', 3);
+        $pembelian->delete();
+
+        $view = $this->controller->index($this->request([
+            'tab' => 'pembelian', 'dari' => $hari, 'sampai' => $hari,
+        ]));
+
+        $this->assertSame(0, $view->getData()['totalPembelian']);
+        $this->assertSame(0, $view->getData()['labaBersih']);
+        $this->assertCount(0, $view->getData()['transaksi']);
+    }
+
+    public function test_laporan_hanya_menghitung_pembelian_aktif(): void
+    {
+        $hari = now()->toDateString();
+        Transaksi::create([
+            'jenis' => 'penjualan',
+            'tanggal' => $hari,
+            'id_user' => $this->pemilik->id,
+            'total' => 50000,
+        ]);
+
+        $terhapus = Transaksi::create([
+            'jenis' => 'pembelian',
+            'tanggal' => $hari,
+            'id_user' => $this->pemilik->id,
+            'total' => 21000,
+        ]);
+        LaporanPembelian::create([
+            'id_pembelian' => $terhapus->id_transaksi,
+            'tanggal' => $hari,
+            'total' => 21000,
+            'id_user' => $this->pemilik->id,
+        ]);
+
+        $aktif = Transaksi::create([
+            'jenis' => 'pembelian',
+            'tanggal' => $hari,
+            'id_user' => $this->pemilik->id,
+            'total' => 10000,
+        ]);
+        LaporanPembelian::create([
+            'id_pembelian' => $aktif->id_transaksi,
+            'tanggal' => $hari,
+            'total' => 10000,
+            'id_user' => $this->pemilik->id,
+        ]);
+
+        $terhapus->delete();
+
+        $view = $this->controller->index($this->request([
+            'tab' => 'pembelian', 'dari' => $hari, 'sampai' => $hari,
+        ]));
+
+        $this->assertSame(10000, $view->getData()['totalPembelian']);
+        $this->assertSame(40000, $view->getData()['labaBersih']);
+        $this->assertCount(1, $view->getData()['transaksi']);
+        $this->assertSame($aktif->id_transaksi, $view->getData()['transaksi']->first()->id_transaksi);
+    }
+
+    public function test_laporan_periode_kosong_mengabaikan_penjualan_terhapus(): void
+    {
+        $hari = now()->toDateString();
+        $produk = $this->createProduk();
+        $penjualan = Transaksi::create([
+            'jenis' => 'penjualan',
+            'tanggal' => $hari,
+            'id_user' => $this->pemilik->id,
+            'total' => 20000,
+        ]);
+        \App\Models\DetailTransaksi::create([
+            'id_transaksi' => $penjualan->id_transaksi,
+            'id_produk' => $produk->id_produk,
+            'jumlah' => 2,
+            'harga' => 10000,
+            'subtotal' => 20000,
+            'tipe_stok' => 'toko',
+        ]);
+        $penjualan->delete();
+
+        $view = $this->controller->index($this->request([
+            'dari' => $hari,
+            'sampai' => $hari,
+        ]));
+        $produkTerlaris = $view->getData()['produkTerlaris'];
+
+        $this->assertSame(0, $view->getData()['totalTransaksi']);
+        $this->assertSame(0, $produkTerlaris->sum('total_terjual'));
+    }
+
+    public function test_produk_terlaris_hanya_menghitung_penjualan_aktif(): void
+    {
+        $hari = now()->toDateString();
+        $produk = $this->createProduk();
+        $dua = Transaksi::create(['jenis' => 'penjualan', 'tanggal' => $hari, 'id_user' => $this->pemilik->id, 'total' => 20000]);
+        \App\Models\DetailTransaksi::create(['id_transaksi' => $dua->id_transaksi, 'id_produk' => $produk->id_produk, 'jumlah' => 2, 'harga' => 10000, 'subtotal' => 20000, 'tipe_stok' => 'toko']);
+        $lima = Transaksi::create(['jenis' => 'penjualan', 'tanggal' => $hari, 'id_user' => $this->pemilik->id, 'total' => 50000]);
+        \App\Models\DetailTransaksi::create(['id_transaksi' => $lima->id_transaksi, 'id_produk' => $produk->id_produk, 'jumlah' => 5, 'harga' => 10000, 'subtotal' => 50000, 'tipe_stok' => 'toko']);
+        $dua->delete();
+
+        $view = $this->controller->index($this->request(['dari' => $hari, 'sampai' => $hari]));
+        $produkTerlaris = $view->getData()['produkTerlaris']->first();
+
+        $this->assertSame(1, $view->getData()['totalTransaksi']);
+        $this->assertSame(5, (int) $produkTerlaris->total_terjual);
+    }
+
     public function test_produk_terlaris_mengabaikan_penjualan_terhapus(): void
     {
         $hari = now()->toDateString();
